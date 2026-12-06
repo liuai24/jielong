@@ -241,8 +241,10 @@
   // 兜底：数字紧贴名字，如“10天空”
   var RE_SERIAL2 = /^\s*(?:(?:序号|编号|序號)\s*[:：]?\s*)?(\d{1,3})(?=[^\d\s])/;
 
-  // 名字后面出现这些符号就截断
-  var CUT_RE = /[,，、;；:：|/\\!！?？\t]/;
+  // 名字后面出现这些符号就截断（逗号、冒号另做判断，昵称里常有）
+  var CUT_RE = /[、;；|/\\!！?？\t]/;
+  // 逗号/冒号只有后面跟空格或数字时才算分隔，避免切坏“对，但我要起床了”“Re:进击的…”
+  var WEAK_SEP_RE = /[,，:：](?=[\s+＋]|\d)/;
 
   // 去掉尾部电话、括号备注、“+1”“2人”等
   function cleanRest(s){
@@ -250,7 +252,7 @@
     for(i = 0; i < 5; i++){
       prev = out;
       out = out.replace(/[+＋]?\d[\d\s\-－—]{6,}\d\s*$/, "");   // 手机号 / 长数字
-      out = out.replace(/[（(\[【][^）)\]】]*[）)\]】]\s*$/, ""); // 尾部括号备注
+      out = out.replace(/([^（(\[【])[（(\[【][^）)\]】]*[）)\]】]\s*$/, "$1"); // 尾部括号备注（前面至少要有一个字，避免吃掉整行）
       out = out.replace(/\s*[+＋]\s*\d+\s*$/, "");              // +1
       out = out.replace(/\s*\d+\s*人\s*$/, "");                 // 2人
       out = out.trim();
@@ -260,15 +262,25 @@
   }
 
   // 用于比较的“指纹”：只保留文字和数字，去掉一切符号、空格、大小写差异
+  // 纯符号/纯表情昵称（🐟、。。、·····）没有文字，改用原样作为指纹，不能丢
   function normKey(name){
-    return nfkc(name).toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    var s = nfkc(name);
+    var k = s.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    return k || "~" + s.replace(/\s+/g, "");
   }
+
+  // 没有序号时，只有“像名字的短词”才收；公告、说明、长句一律跳过
+  var PLAIN_NAME_RE = /^[^\s：:，,。；;!?！？]{1,14}$/u;
 
   function parseText(text){
     var lines = text.split(/\r?\n/), entries = [], noSerial = 0, i;
+    var hasSerial = lines.some(function(l){ return RE_SERIAL.test(nfkc(l).trim()); });
+    var lastEntry = null, lastLineIdx = -1;
+
     for(i = 0; i < lines.length; i++){
       var raw = lines[i];
-      var line = nfkc(raw).trim();
+      // 去掉不可见字符（微信昵称里常见）
+      var line = nfkc(raw).replace(/[\u3164\u115F\u1160\u200B\u2060\uFEFF\u00AD]/g, " ").trim();
       if(!line) continue;
       if(/^[#\-=*·_\s]+$/.test(line)) continue;          // 装饰线
       if(/^#/.test(line) && /接龙/.test(line)) continue;  // “#接龙”标题
@@ -286,25 +298,44 @@
         }
       }
 
-      // 没有序号又像标题/说明行，直接跳过
-      if(!serial && /(接龙|名单|报名|统计|截至|收款|备注|姓名)/.test(line)) continue;
+      // 没有序号：标题/公告/说明行直接跳过
+      if(!serial){
+        if(/(接龙|名单|报名|统计|截至|收款|备注|姓名)/.test(line)) continue;
+        if(!PLAIN_NAME_RE.test(line)) continue;
+      }
 
-      rest = cleanRest(rest);
-      rest = rest.replace(/^[\s.,，、;；:：\-—_~*|/\\·]+/, "");
+      var cleaned = cleanRest(rest);
+      var rawRest = cleaned.trim();
+      rest = cleaned.replace(/^[\s.,，、;；:：\-—_~*|/\\·]+/, "");
 
       var ci = rest.search(CUT_RE);
-      var name = (ci >= 0 ? rest.slice(0, ci) : rest).trim();
+      if(ci >= 0) rest = rest.slice(0, ci);
+      var weak = rest.match(WEAK_SEP_RE);
+      if(weak) rest = rest.slice(0, weak.index);
+
+      var name = rest.trim();
 
       // 去首尾符号、emoji，压缩中间空格
       name = name.replace(/^[\s\p{P}\p{S}]+/u, "").replace(/[\s\p{P}\p{S}]+$/u, "").replace(/\s+/g, " ").trim();
-      if(!name) name = rest.trim();
+      if(!name) name = rawRest;
       if(!name) continue;
 
-      var key = normKey(name);
-      if(!key) continue;
-      if(!serial) noSerial++;
+      // 名字被换行拆开（如“228. 英 / 俊 / 潇 / 洒”），接回上一条
+      if(!serial && hasSerial && lastEntry && lastEntry.serial && (i - 1 === lastLineIdx) &&
+         /^[\p{Script=Han}]{1,3}$/u.test(name) && lastEntry.name.length + name.length <= 8){
+        lastEntry.name += name;
+        lastEntry.raw += name;
+        lastEntry.key = normKey(lastEntry.name);
+        lastLineIdx = i;
+        continue;
+      }
 
-      entries.push({ raw: raw.trim(), serial: serial, name: name, key: key });
+      var key = normKey(name);
+      if(!serial) noSerial++;
+      var entry = { raw: raw.trim(), serial: serial, name: name, key: key };
+      entries.push(entry);
+      lastEntry = entry;
+      lastLineIdx = i;
     }
     return { entries: entries, noSerial: noSerial };
   }
